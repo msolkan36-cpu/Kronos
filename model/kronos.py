@@ -89,7 +89,7 @@ class KronosTokenizer(nn.Module, PyTorchModelHubMixin):
         z = self.embed(x)
 
         for layer in self.encoder:
-            z = layer(z)
+            z = layer(z)[0]
 
         z = self.quant_embed(z) # (B, T, codebook)
 
@@ -102,12 +102,12 @@ class KronosTokenizer(nn.Module, PyTorchModelHubMixin):
 
         # Decoder layers (for pre part - s1 bits)
         for layer in self.decoder:
-            z_pre = layer(z_pre)
+            z_pre = layer(z_pre)[0]
         z_pre = self.head(z_pre)
 
         # Decoder layers (for full codebook)
         for layer in self.decoder:
-            z = layer(z)
+            z = layer(z)[0]
         z = self.head(z)
 
         return (z_pre, z), bsq_loss, quantized, z_indices
@@ -152,7 +152,7 @@ class KronosTokenizer(nn.Module, PyTorchModelHubMixin):
         """
         z = self.embed(x)
         for layer in self.encoder:
-            z = layer(z)
+            z = layer(z)[0]
         z = self.quant_embed(z)
 
         bsq_loss, quantized, z_indices = self.tokenizer(z, half=half, collect_metrics=False)
@@ -172,7 +172,7 @@ class KronosTokenizer(nn.Module, PyTorchModelHubMixin):
         quantized = self.indices_to_bits(x, half)
         z = self.post_quant_embed(quantized)
         for layer in self.decoder:
-            z = layer(z)
+            z = layer(z)[0]
         z = self.head(z)
         return z
 
@@ -258,7 +258,7 @@ class Kronos(nn.Module, PyTorchModelHubMixin):
         x = self.token_drop(x)
 
         for layer in self.transformer:
-            x = layer(x, key_padding_mask=padding_mask)
+            x = layer(x, key_padding_mask=padding_mask)[0]
 
         x = self.norm(x)
 
@@ -275,7 +275,7 @@ class Kronos(nn.Module, PyTorchModelHubMixin):
         s2_logits = self.head.cond_forward(x2)
         return s1_logits, s2_logits
 
-    def decode_s1(self, s1_ids, s2_ids, stamp=None, padding_mask=None):
+    def decode_s1(self, s1_ids, s2_ids, stamp=None, padding_mask=None, past_kv_list=None, kv_offset=0, return_kv=False):
         """
         Decodes only the s1 tokens.
 
@@ -287,11 +287,18 @@ class Kronos(nn.Module, PyTorchModelHubMixin):
             s2_ids (torch.Tensor): Input tensor of s2 token IDs. Shape: [batch_size, seq_len]
             stamp (torch.Tensor, optional): Temporal stamp tensor. Shape: [batch_size, seq_len]. Defaults to None.
             padding_mask (torch.Tensor, optional): Mask for padding tokens. Shape: [batch_size, seq_len]. Defaults to None.
+            past_kv_list (list, optional): List of (k, v) tuples per layer from previous decode_s1 calls.
+            kv_offset (int): Number of cached tokens (for RoPE indexing).
+            return_kv (bool): If True, return KV cache list.
 
         Returns:
-            Tuple[torch.Tensor, torch.Tensor]:
-                - s1 logits: Logits for s1 token predictions. Shape: [batch_size, seq_len, s1_vocab_size]
-                - context: Context representation from the Transformer. Shape: [batch_size, seq_len, d_model]
+            If return_kv=False:
+                Tuple[torch.Tensor, torch.Tensor]:
+                    - s1 logits: Logits for s1 token predictions. Shape: [batch_size, seq_len, s1_vocab_size]
+                    - context: Context representation from the Transformer. Shape: [batch_size, seq_len, d_model]
+            If return_kv=True:
+                Tuple[torch.Tensor, torch.Tensor, list]:
+                    - s1 logits, context, kv_list
         """
         x = self.embedding([s1_ids, s2_ids])
         if stamp is not None:
@@ -299,12 +306,18 @@ class Kronos(nn.Module, PyTorchModelHubMixin):
             x = x + time_embedding
         x = self.token_drop(x)
 
-        for layer in self.transformer:
-            x = layer(x, key_padding_mask=padding_mask)
+        new_kv_list = []
+        for i, layer in enumerate(self.transformer):
+            past_kv = past_kv_list[i] if past_kv_list is not None else None
+            x, new_kv = layer(x, key_padding_mask=padding_mask, past_kv=past_kv, kv_offset=kv_offset)
+            new_kv_list.append(new_kv)
 
         x = self.norm(x)
 
         s1_logits = self.head(x)
+
+        if return_kv:
+            return s1_logits, x, new_kv_list
         return s1_logits, x
 
     def decode_s2(self, context, s1_ids, padding_mask=None):
@@ -372,9 +385,8 @@ def top_k_top_p_filtering(
 
 def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_logits=True):
     logits = logits / temperature
-    if top_k is not None or top_p is not None:
-        if top_k > 0 or top_p < 1.0:
-            logits = top_k_top_p_filtering(logits, top_k=top_k, top_p=top_p)
+    if (top_k is not None and top_k > 0) or (top_p is not None and top_p < 1.0):
+        logits = top_k_top_p_filtering(logits, top_k=top_k or 0, top_p=top_p or 1.0)
 
     probs = F.softmax(logits, dim=-1)
 
@@ -384,6 +396,163 @@ def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_l
         x = torch.multinomial(probs, num_samples=1)
 
     return x
+
+
+def auto_regressive_inference_kv(tokenizer, model, x, x_stamp, y_stamp, max_context, pred_len, clip=5, T=1.0, top_k=0, top_p=0.99, sample_count=5, verbose=False, past_buffers=None, return_samples=False):
+    """Auto-regressive inference with KV cache.
+
+    Uses KV cache within the autoregressive loop (step 0 processes all tokens,
+    subsequent steps only process the newest token with cached K/V).
+
+    Args:
+        past_buffers: Optional dict from a previous call containing 'pre', 'post', 'seq_len', 'kv_list'.
+                      Enables between-cycle KV cache.
+        return_samples: If True, return per-sample predictions with shape
+                        (batch, sample_count, full_len, n_features) as second element.
+
+    Returns:
+        When return_samples=False:
+            numpy.ndarray: Predicted prices, shape (batch, pred_len, n_features)
+            dict: Updated KV cache buffers for the next cycle.
+        When return_samples=True:
+            numpy.ndarray: Mean predicted prices, shape (batch, pred_len, n_features)
+            numpy.ndarray: Per-sample predictions, shape (batch, sample_count, full_len, n_features)
+            dict: Updated KV cache buffers for the next cycle.
+    """
+    with torch.no_grad():
+        x = torch.clip(x, -clip, clip)
+
+        device = x.device
+        x = x.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, x.size(1), x.size(2)).to(device)
+        x_stamp = x_stamp.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, x_stamp.size(1), x_stamp.size(2)).to(device)
+        y_stamp = y_stamp.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, y_stamp.size(1), y_stamp.size(2)).to(device)
+
+        x_token = tokenizer.encode(x, half=True)
+
+        initial_seq_len = x.size(1)
+        batch_size = x_token[0].size(0)
+        total_seq_len = initial_seq_len + pred_len
+        full_stamp = torch.cat([x_stamp, y_stamp], dim=1)
+
+        generated_pre = x_token[0].new_empty(batch_size, pred_len)
+        generated_post = x_token[1].new_empty(batch_size, pred_len)
+
+        pre_buffer = x_token[0].new_zeros(batch_size, max_context)
+        post_buffer = x_token[1].new_zeros(batch_size, max_context)
+        buffer_len = min(initial_seq_len, max_context)
+        if buffer_len > 0:
+            start_idx = max(0, initial_seq_len - max_context)
+            pre_buffer[:, :buffer_len] = x_token[0][:, start_idx:start_idx + buffer_len]
+            post_buffer[:, :buffer_len] = x_token[1][:, start_idx:start_idx + buffer_len]
+
+        if verbose:
+            ran = trange
+        else:
+            ran = range
+
+        kv_list = None
+
+        for i in ran(pred_len):
+            current_seq_len = initial_seq_len + i
+            window_len = min(current_seq_len, max_context)
+
+            if i == 0:
+                if past_buffers and past_buffers.get("kv_list") is not None and window_len <= max_context:
+                    reuse_len = min(past_buffers["seq_len"], window_len)
+                    if reuse_len == window_len:
+                        kv_list = past_buffers["kv_list"]
+                        cached_seq_len = past_buffers["seq_len"]
+                        remaining = window_len - cached_seq_len
+                        if remaining > 0:
+                            new_pre = pre_buffer[:, cached_seq_len:window_len]
+                            new_post = post_buffer[:, cached_seq_len:window_len]
+                            context_end = current_seq_len
+                            context_start = max(0, context_end - max_context)
+                            current_stamp = full_stamp[:, context_start:context_end, :].contiguous()
+                            new_stamp = current_stamp[:, cached_seq_len:, :].contiguous()
+                            _, _, new_kv = model.decode_s1(
+                                new_pre, new_post, new_stamp,
+                                past_kv_list=kv_list, kv_offset=cached_seq_len, return_kv=True,
+                            )
+                            kv_list = new_kv
+                        step_complete = True
+                    else:
+                        step_complete = False
+                else:
+                    step_complete = False
+
+                if not step_complete:
+                    input_tokens = [
+                        pre_buffer[:, :window_len],
+                        post_buffer[:, :window_len]
+                    ]
+                    context_end = current_seq_len
+                    context_start = max(0, context_end - max_context)
+                    current_stamp = full_stamp[:, context_start:context_end, :].contiguous()
+                    s1_logits, context, kv_list = model.decode_s1(
+                        input_tokens[0], input_tokens[1], current_stamp, return_kv=True,
+                    )
+            else:
+                if current_seq_len <= max_context:
+                    new_pre = pre_buffer[:, window_len - 1:window_len]
+                    new_post = post_buffer[:, window_len - 1:window_len]
+                else:
+                    new_pre = pre_buffer[:, -1:]
+                    new_post = post_buffer[:, -1:]
+
+                context_end = current_seq_len
+                context_start = max(0, context_end - max_context)
+                current_stamp = full_stamp[:, context_start:context_end, :].contiguous()
+                new_stamp = current_stamp[:, -1:, :].contiguous()
+
+                s1_logits, context, kv_list = model.decode_s1(
+                    new_pre, new_post, new_stamp,
+                    past_kv_list=kv_list, kv_offset=current_seq_len - 1, return_kv=True,
+                )
+
+            s1_logits = s1_logits[:, -1, :]
+            sample_pre = sample_from_logits(s1_logits, temperature=T, top_k=top_k, top_p=top_p, sample_logits=True)
+
+            s2_logits = model.decode_s2(context, sample_pre)
+            s2_logits = s2_logits[:, -1, :]
+            sample_post = sample_from_logits(s2_logits, temperature=T, top_k=top_k, top_p=top_p, sample_logits=True)
+
+            generated_pre[:, i] = sample_pre.squeeze(-1)
+            generated_post[:, i] = sample_post.squeeze(-1)
+
+            if current_seq_len < max_context:
+                pre_buffer[:, current_seq_len] = sample_pre.squeeze(-1)
+                post_buffer[:, current_seq_len] = sample_post.squeeze(-1)
+            else:
+                pre_buffer.copy_(torch.roll(pre_buffer, shifts=-1, dims=1))
+                post_buffer.copy_(torch.roll(post_buffer, shifts=-1, dims=1))
+                pre_buffer[:, -1] = sample_pre.squeeze(-1)
+                post_buffer[:, -1] = sample_post.squeeze(-1)
+
+        full_pre = torch.cat([x_token[0], generated_pre], dim=1)
+        full_post = torch.cat([x_token[1], generated_post], dim=1)
+
+        context_start = max(0, total_seq_len - max_context)
+        input_tokens = [
+            full_pre[:, context_start:total_seq_len].contiguous(),
+            full_post[:, context_start:total_seq_len].contiguous()
+        ]
+        z = tokenizer.decode(input_tokens, half=True)
+        z = z.reshape(-1, sample_count, z.size(1), z.size(2))
+        preds = z.cpu().numpy()
+        preds_mean = np.mean(preds, axis=1)
+
+        kv_state = {
+            "pre": pre_buffer.clone(),
+            "post": post_buffer.clone(),
+            "seq_len": total_seq_len,
+            "kv_list": kv_list,
+            "initial_seq_len": initial_seq_len,
+        }
+
+        if return_samples:
+            return preds_mean, preds, kv_state
+        return preds_mean, kv_state
 
 
 def auto_regressive_inference(tokenizer, model, x, x_stamp, y_stamp, max_context, pred_len, clip=5, T=1.0, top_k=0, top_p=0.99, sample_count=5, verbose=False):
@@ -515,6 +684,115 @@ class KronosPredictor:
                                           self.clip, T, top_k, top_p, sample_count, verbose)
         preds = preds[:, -pred_len:, :]
         return preds
+
+    def generate_kv(self, x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose, past_buffers=None, return_samples=False):
+        x_tensor = torch.from_numpy(np.array(x).astype(np.float32)).to(self.device)
+        x_stamp_tensor = torch.from_numpy(np.array(x_stamp).astype(np.float32)).to(self.device)
+        y_stamp_tensor = torch.from_numpy(np.array(y_stamp).astype(np.float32)).to(self.device)
+
+        if return_samples:
+            preds_mean, preds_samples, kv_state = auto_regressive_inference_kv(
+                self.tokenizer, self.model, x_tensor, x_stamp_tensor, y_stamp_tensor,
+                self.max_context, pred_len, self.clip, T, top_k, top_p, sample_count, verbose,
+                past_buffers=past_buffers, return_samples=True,
+            )
+            preds_mean = preds_mean[:, -pred_len:, :]
+            preds_samples = preds_samples[:, :, -pred_len:, :]
+            return preds_mean, preds_samples, kv_state
+        else:
+            preds, kv_state = auto_regressive_inference_kv(
+                self.tokenizer, self.model, x_tensor, x_stamp_tensor, y_stamp_tensor,
+                self.max_context, pred_len, self.clip, T, top_k, top_p, sample_count, verbose,
+                past_buffers=past_buffers,
+            )
+            preds = preds[:, -pred_len:, :]
+            return preds, kv_state
+
+    def predict_kv(self, df, x_timestamp, y_timestamp, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True, past_kv_state=None, return_samples=False):
+        """Predict with KV cache support.
+
+        Args:
+            return_samples: If True, returns (pred_mean_df, pred_samples_dfs, kv_state).
+                            pred_samples_dfs is a list of DataFrames, one per sample.
+
+        Returns:
+            When return_samples=False (default):
+                pd.DataFrame: Mean prediction with columns [open, high, low, close, volume, amount]
+                dict: KV cache state for the next cycle.
+            When return_samples=True:
+                pd.DataFrame: Mean prediction DataFrame
+                list[pd.DataFrame]: Per-sample prediction DataFrames (len = sample_count)
+                dict: KV cache state for the next cycle.
+        """
+        if not isinstance(df, pd.DataFrame):
+            raise ValueError("Input must be a pandas DataFrame.")
+
+        if not all(col in df.columns for col in self.price_cols):
+            raise ValueError(f"Price columns {self.price_cols} not found in DataFrame.")
+
+        df = df.copy()
+        if self.vol_col not in df.columns:
+            df[self.vol_col] = 0.0
+            df[self.amt_vol] = 0.0
+        if self.amt_vol not in df.columns and self.vol_col in df.columns:
+            df[self.amt_vol] = df[self.vol_col] * df[self.price_cols].mean(axis=1)
+
+        if df[self.price_cols + [self.vol_col, self.amt_vol]].isnull().values.any():
+            raise ValueError("Input DataFrame contains NaN values in price or volume columns.")
+
+        x_time_df = calc_time_stamps(x_timestamp)
+        y_time_df = calc_time_stamps(y_timestamp)
+
+        x = df[self.price_cols + [self.vol_col, self.amt_vol]].values.astype(np.float32)
+        x_stamp = x_time_df.values.astype(np.float32)
+        y_stamp = y_time_df.values.astype(np.float32)
+
+        # Reuse cached normalization if possible
+        if past_kv_state and past_kv_state.get("x_mean") is not None and past_kv_state.get("x_std") is not None:
+            x_mean = past_kv_state["x_mean"]
+            x_std = past_kv_state["x_std"]
+        else:
+            x_mean, x_std = np.mean(x, axis=0), np.std(x, axis=0)
+
+        x = (x - x_mean) / (x_std + 1e-5)
+        x = np.clip(x, -self.clip, self.clip)
+
+        x = x[np.newaxis, :]
+        x_stamp = x_stamp[np.newaxis, :]
+        y_stamp = y_stamp[np.newaxis, :]
+
+        if return_samples:
+            preds_mean, preds_samples, kv_state = self.generate_kv(
+                x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose,
+                past_buffers=past_kv_state, return_samples=True,
+            )
+            # preds_mean: (1, pred_len, 6), preds_samples: (1, sample_count, pred_len, 6)
+            preds_mean = preds_mean.squeeze(0)
+            preds_mean = preds_mean * (x_std + 1e-5) + x_mean
+
+            preds_samples = preds_samples.squeeze(0)
+            preds_samples = preds_samples * (x_std + 1e-5) + x_mean
+
+            kv_state["x_mean"] = x_mean
+            kv_state["x_std"] = x_std
+
+            pred_mean_df = pd.DataFrame(preds_mean, columns=self.price_cols + [self.vol_col, self.amt_vol], index=y_timestamp)
+            pred_samples_dfs = [
+                pd.DataFrame(preds_samples[i], columns=self.price_cols + [self.vol_col, self.amt_vol], index=y_timestamp)
+                for i in range(preds_samples.shape[0])
+            ]
+            return pred_mean_df, pred_samples_dfs, kv_state
+        else:
+            preds, kv_state = self.generate_kv(x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose, past_buffers=past_kv_state)
+
+            preds = preds.squeeze(0)
+            preds = preds * (x_std + 1e-5) + x_mean
+
+            kv_state["x_mean"] = x_mean
+            kv_state["x_std"] = x_std
+
+            pred_df = pd.DataFrame(preds, columns=self.price_cols + [self.vol_col, self.amt_vol], index=y_timestamp)
+            return pred_df, kv_state
 
     def predict(self, df, x_timestamp, y_timestamp, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
 
